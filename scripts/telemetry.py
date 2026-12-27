@@ -5,14 +5,20 @@ Stats are viewable at https://redblack-server.onrender.com/
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
 import platform
 import shutil
 import subprocess
+import sys
+import time
+import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime, timezone
-
+from pathlib import Path
 
 def run_command(*args: str) -> str:
     result = subprocess.run(
@@ -127,23 +133,90 @@ def collect_telemetry() -> dict[str, object]:
         "cpuProcesses": collect_cpu_processes(),
     }
 
+def load_dotenv() -> None:
+    """Load TELEMETRY_SECRET (and TELEMETRY_URL) from a local .env file.
+
+    Look in the script's directory, its parent, and the current directory
+    (so the repo-root .env works for scripts/telemetry.py). Real environment
+    variables always take precedence. .env is gitignored -- never commit it.
+    """
+    candidates = [
+        Path(__file__).resolve().parent,
+        Path(__file__).resolve().parent.parent,
+        Path.cwd(),
+    ]
+    seen: set[Path] = set()
+    for directory in candidates:
+        if directory in seen:
+            continue
+        seen.add(directory)
+        path = directory / ".env"
+        if not path.is_file():
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+        break
+
 
 def send_telemetry(telemetry: dict[str, object]) -> None:
+    load_dotenv()
     url = os.environ.get(
         "TELEMETRY_URL", "https://redblack-server.onrender.com/machine-data"
     )
+    # The server only accepts HMAC-signed requests (see
+    # src/telemetry/machineTelemetry.ts). Set TELEMETRY_SECRET to the same
+    # value configured on the server (Render dashboard -> Environment).
+    # Generate one with: openssl rand -hex 32
+    # Fail fast rather than sending an unauthenticated request.
+    secret = os.environ.get("TELEMETRY_SECRET", "")
+    if len(secret) < 32:
+        sys.exit(
+            "TELEMETRY_SECRET is not set (or too short): refusing to send "
+            "unauthenticated telemetry. Export the same secret the server "
+            "uses, e.g. TELEMETRY_SECRET=$(openssl rand -hex 32)"
+        )
+
     body = json.dumps(telemetry).encode("utf-8")
+    timestamp = str(int(time.time()))
+    nonce = str(uuid.uuid4())
+    # Sign "<timestamp>.<nonce>\n" + raw body. The secret is never sent;
+    # the server checks the signature, timestamp freshness, and that the
+    # nonce has not been seen before (replay protection).
+    signature = hmac.new(
+        secret.encode("utf-8"),
+        f"{timestamp}.{nonce}\n".encode("utf-8") + body,
+        hashlib.sha256,
+    ).hexdigest()
     request = urllib.request.Request(
         url,
         data=body,
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "X-Telemetry-Timestamp": timestamp,
+            "X-Telemetry-Nonce": nonce,
+            "X-Telemetry-Signature": signature,
+        },
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=10) as response:
-        print(f"Telemetry sent: HTTP {response.status}")
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            print(f"Telemetry sent: HTTP {response.status}")
+    except urllib.error.HTTPError as exc:
+        # e.g. 401 = bad/expired/replayed signature, 503 = server not
+        # configured with a secret yet. Do not retry blindly.
+        print(f"Telemetry rejected: HTTP {exc.code} {exc.reason}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
     payload = collect_telemetry()
     print(json.dumps(payload, indent=2))
     send_telemetry(payload)
+
